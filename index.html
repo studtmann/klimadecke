@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>Reihenwetter</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<h1 class="name">Reihenwetter</h1>
+<div class="kopf">
+  <label class="feld"><span>Jahr</span><select id="jahr"></select></label>
+  <label class="feld"><span>Farbe nach</span><select id="modus">
+    <option value="max">Höchstwert</option>
+    <option value="abw">Abweichung</option>
+  </select></label>
+</div>
+
+<nav class="reiter" role="tablist">
+  <button id="tab-stricktisch" class="reiter-knopf aktiv" role="tab" aria-selected="true" aria-controls="ansicht-stricktisch" type="button">Stricktisch</button>
+  <button id="tab-farben" class="reiter-knopf" role="tab" aria-selected="false" aria-controls="ansicht-farben" type="button">Farben</button>
+</nav>
+
+<main id="ansicht-stricktisch" role="tabpanel" aria-labelledby="tab-stricktisch">
+  <div id="karte-farbe" aria-hidden="true"></div>
+  <div class="info">
+    <p class="etikett">Diese Reihe</p>
+    <p id="karte-titel" class="titel"></p>
+    <p id="karte-wert" class="wert"></p>
+    <p id="karte-nummer" class="nummer"></p>
+  </div>
+  <div id="meta" class="meta" hidden></div>
+  <button id="karte-haken" class="haupt" type="button">Weiter zur nächsten Reihe</button>
+  <div class="ab-wahl">
+    <label for="ab-datum">Starttag</label>
+    <input type="date" id="ab-datum">
+    <button id="ab-heute" type="button" aria-label="Zum heutigen Tag springen">Heute</button>
+  </div>
+  <p id="hinweis" class="hinweis"></p>
+</main>
+
+<section id="ansicht-farben" class="ansicht-farben" role="tabpanel" aria-labelledby="tab-farben" hidden>
+  <p class="etikett" id="farben-titel"></p>
+  <p class="farben-hinweis" id="farben-hinweis"></p>
+  <ol id="farben-liste" class="farben-liste"></ol>
+</section>
+
+<footer>Messwerte: Deutscher Wetterdienst über Bright Sky</footer>
+
+<script>
+// DWD-Station Dresden-Klotzsche, nahe Radeberg
+const STATION = '01048';
+// DWD-Monatsmittel 1991–2020 dieser Station, Januar bis Dezember
+const klima = [0.5, 1.4, 4.7, 9.7, 13.9, 17.2, 19.4, 19.1, 14.6, 9.8, 4.9, 1.7];
+
+const zahl = x => x.toLocaleString('de-DE', {minimumFractionDigits: 1, maximumFractionDigits: 1});
+const iso = d => d.toLocaleDateString('sv-SE');
+const datumLang = d => new Date(d + 'T12:00').toLocaleDateString('de-DE', {day: 'numeric', month: 'long'});
+const wochentag = d => new Date(d + 'T12:00').toLocaleDateString('de-DE', {weekday: 'long'});
+const tagImJahr = datum => {
+  const d = new Date(datum + 'T12:00');
+  return Math.round((d - new Date(d.getFullYear() + '-01-01T12:00')) / 864e5) + 1;
+};
+// Kalenderwoche nach ISO 8601
+function kalenderwoche(datum) {
+  const d = new Date(datum + 'T12:00');
+  const donnerstag = new Date(d);
+  donnerstag.setDate(d.getDate() + (3 - ((d.getDay() + 6) % 7)));
+  const erster = new Date(donnerstag.getFullYear() + '-01-01T12:00');
+  return 1 + Math.round((donnerstag - erster) / 864e5 / 7);
+}
+
+const heute = new Date();
+const gestern = new Date();
+gestern.setDate(gestern.getDate() - 1);
+const gesternIso = iso(gestern);
+const heuteIso = iso(heute);
+
+// 20 Stufen für Höchstwerte: unter -10, 18 Stufen zu je 2,5 °C, ab 35
+const FARBEN = ['#2b0a57','#3b1f8c','#3a3fb5','#2c62c9','#2383d1','#27a3cf','#43bec4','#6fd0ae','#9bdc95','#c3e67f','#e4ec6c','#f9e659','#fdd049','#fcb53c','#f89732','#f1762b','#e55327','#d12f24','#a91523','#6e0720'];
+const klasse = t => t < -10 ? 0 : t >= 35 ? 19 : 1 + Math.floor((t + 10) / 2.5);
+
+// Abweichung: je 0,5 °C eine Stufe, in beide Richtungen bis ±2,5 °C
+const ABW_STUFE = 0.5, ABW_STUFEN = 5;
+const ABW_KALT = ['#dfe9f6','#bfd5ed','#9ab9e0','#6f96d0','#3f6db8','#22478f'];
+const ABW_WARM = ['#fbe2dd','#f7bdb5','#ef9289','#e5645a','#cf3e2c','#a8241a'];
+const abwStufe = v => Math.min(ABW_STUFEN, Math.floor(Math.abs(v) / ABW_STUFE + 1e-9));
+const abwFarbe = v => (v < 0 ? ABW_KALT : ABW_WARM)[abwStufe(v)];
+
+// Farbe und fortlaufende Farbnummer eines Messwerts
+function farbInfo(wert, modus) {
+  if (modus === 'max') {
+    const k = klasse(wert);
+    return {farbe: FARBEN[k], nummer: k + 1};
+  }
+  const stufe = abwStufe(wert);
+  // Reihenfolge der Skala: kalt ab Stufe 5 bis 0, danach warm ab Stufe 0 bis 5
+  return {farbe: abwFarbe(wert), nummer: wert < 0 ? ABW_STUFEN + 1 - stufe : ABW_STUFEN + 2 + stufe};
+}
+const wertImModus = (tag, modus) => modus === 'max' ? tag.max : tag.abw;
+
+// ---------- Zustand: nur für die laufende Sitzung, keine Speicherung ----------
+let zustand = {jahr: '', tage: []};
+let modus = 'max';
+let start = null;      // aktueller Tag, ab dem Reihe für Reihe weitergeklappt wird
+
+const tagBei = datum => zustand.tage.find(t => t.datum >= datum) || null;
+const tagNach = datum => zustand.tage.find(t => t.datum > datum) || null;
+
+// ---------- Daten laden ----------
+async function holeRohwerte(von, bis) {
+  const r = await fetch(`https://api.brightsky.dev/weather?dwd_station_id=${STATION}&date=${von}&last_date=${bis}T23:00&tz=Europe/Berlin`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const {weather, sources} = await r.json();
+  const prognose = new Set(sources.filter(q => q.observation_type === 'forecast').map(q => q.id));
+  const tage = {};
+  for (const w of weather) {
+    if (prognose.has(w.source_id)) continue;
+    const eintrag = (tage[w.timestamp.slice(0, 10)] ??= {
+      temp: [], sonne: [], regen: [], wind: []
+    });
+    if (w.temperature !== null) eintrag.temp.push(w.temperature);
+    if (w.sunshine !== null && w.sunshine !== undefined) eintrag.sonne.push(w.sunshine);
+    if (w.precipitation !== null && w.precipitation !== undefined) eintrag.regen.push(w.precipitation);
+    if (w.wind_speed !== null && w.wind_speed !== undefined) eintrag.wind.push(w.wind_speed);
+  }
+  const summe = a => a.reduce((x, y) => x + y, 0);
+  const roh = [];
+  for (const [datum, e] of Object.entries(tage).sort()) {
+    if (e.temp.length < 20) continue; // unvollständige Tage auslassen
+    roh.push({
+      datum,
+      min: Math.min(...e.temp),
+      max: Math.max(...e.temp),
+      mean: summe(e.temp) / e.temp.length,
+      sonne: e.sonne.length ? summe(e.sonne) / 60 : null,
+      regen: e.regen.length ? summe(e.regen) : null,
+      wind: e.wind.length ? summe(e.wind) / e.wind.length : null
+    });
+  }
+  return roh;
+}
+
+async function ladeJahr(jahr) {
+  const von = `${jahr}-01-01`;
+  const ende = [`${jahr}-12-31`, gesternIso].sort()[0];
+  let roh = [], fehler = null;
+  if (ende >= von) {
+    try { roh = await holeRohwerte(von, ende); }
+    catch (e) { fehler = e; }
+  }
+  const tage = roh.sort((a, b) => a.datum < b.datum ? -1 : 1).map(w => ({
+    datum: w.datum, min: w.min, mean: w.mean, max: w.max,
+    sonne: w.sonne, regen: w.regen, wind: w.wind,
+    abw: w.mean - klima[Number(w.datum.slice(5, 7)) - 1],
+    tag: tagImJahr(w.datum)
+  }));
+  tage.forEach((t, i) => { t.reihe = i + 1; });
+  return {tage, fehler};
+}
+
+// ---------- Anzeige ----------
+function zeigeKarte() {
+  const flaeche = document.getElementById('karte-farbe');
+  const titel = document.getElementById('karte-titel');
+  const wert = document.getElementById('karte-wert');
+  const nummer = document.getElementById('karte-nummer');
+  const knopf = document.getElementById('karte-haken');
+  const meta = document.getElementById('meta');
+  const wahl = document.querySelector('.ab-wahl');
+  const feld = document.getElementById('ab-datum');
+  const t = zustand.tage.find(x => x.datum === start) || null;
+  const letzter = zustand.tage[zustand.tage.length - 1];
+
+  // Tagesauswahl zeigt immer die aktuelle Position
+  if (letzter) {
+    feld.disabled = false;
+    feld.min = zustand.tage[0].datum;
+    feld.max = letzter.datum;
+    feld.value = t ? t.datum : letzter.datum;
+  } else {
+    feld.disabled = true;
+    feld.value = '';
+    feld.removeAttribute('min');
+    feld.removeAttribute('max');
+  }
+  wahl.hidden = !letzter;
+
+  if (!t) {
+    flaeche.style.background = '#fff';
+    titel.textContent = zustand.tage.length ? 'Ende des Jahres' : 'Noch keine Reihe';
+    wert.textContent = zustand.tage.length
+      ? `Alle Reihen bis ${datumLang(letzter.datum)} sind durch. Wähle einen Starttag, um noch einmal zu beginnen.`
+      : `Für ${zustand.jahr} liegen noch keine Messwerte vor.`
+        + (Number(zustand.jahr) === heute.getFullYear() ? ' Die erste Reihe erscheint am 2. Januar.' : '');
+    nummer.textContent = '';
+    meta.hidden = true;
+    knopf.hidden = true;
+    return;
+  }
+
+  const info = farbInfo(wertImModus(t, modus), modus);
+  flaeche.style.background = info.farbe;
+  titel.textContent = `Tag ${t.tag} · ${datumLang(t.datum)}`;
+  wert.textContent = (modus === 'max' ? `Höchstwert ${zahl(t.max)} °C` : `Abweichung ${t.abw > 0 ? '+' : ''}${zahl(t.abw)} °C`)
+    + (t.min !== null ? ` · ${zahl(t.min)} bis ${zahl(t.max)} °C` : '');
+  nummer.textContent = `Farbe ${info.nummer}`;
+  knopf.hidden = false;
+  knopf.textContent = tagNach(t.datum) ? 'Weiter zur nächsten Reihe' : 'Letzte Reihe des Jahres';
+
+  // Metadaten zum Tag
+  const teile = [wochentag(t.datum), `KW ${kalenderwoche(t.datum)}`, `Reihe ${t.reihe} von ${zustand.tage.length}`];
+  if (t.sonne !== null) teile.push(`Sonne ${zahl(t.sonne)} h`);
+  if (t.regen !== null) teile.push(`Regen ${zahl(t.regen)} mm`);
+  if (t.wind !== null) teile.push(`Wind ${Math.round(t.wind)} km/h`);
+  meta.innerHTML = '';
+  for (const teil of teile) {
+    const span = document.createElement('span');
+    span.className = 'meta-punkt';
+    span.textContent = teil;
+    meta.append(span);
+  }
+  meta.hidden = false;
+}
+
+// ---------- Farbskala als eigener Reiter ----------
+const minus = t => String(t).replace('-', '−');
+const grenze = x => x === 0 ? '0' : minus(x.toLocaleString('de-DE', {maximumFractionDigits: 1}));
+
+// Temperaturbereich je Farbnummer
+function bereiche(wahl) {
+  const liste = [];
+  if (wahl === 'max') {
+    for (let n = 1; n <= 20; n++) {
+      const k = n - 1;
+      let lo = null, hi = null;
+      if (k === 0) hi = -10;
+      else if (k === 19) lo = 35;
+      else { lo = -10 + 2.5 * (k - 1); hi = lo + 2.5; }
+      liste.push({nummer: n, farbe: FARBEN[k], lo, hi});
+    }
+    return liste;
+  }
+  for (let n = 1; n <= 12; n++) {
+    if (n <= ABW_STUFEN + 1) {
+      const s = ABW_STUFEN + 1 - n;
+      liste.push({nummer: n, farbe: ABW_KALT[s], lo: s === ABW_STUFEN ? null : -ABW_STUFE * (s + 1), hi: -ABW_STUFE * s});
+    } else {
+      const s = n - (ABW_STUFEN + 2);
+      liste.push({nummer: n, farbe: ABW_WARM[s], lo: ABW_STUFE * s, hi: s === ABW_STUFEN ? null : ABW_STUFE * (s + 1)});
+    }
+  }
+  return liste;
+}
+
+const bereichText = e =>
+  e.lo === null ? `unter ${grenze(e.hi)} °C`
+  : e.hi === null ? `ab ${grenze(e.lo)} °C`
+  : `${grenze(e.lo)} bis ${grenze(e.hi)} °C`;
+
+function zeigeFarben() {
+  document.getElementById('farben-titel').textContent =
+    modus === 'max' ? 'Farbskala nach Höchstwert' : 'Farbskala nach Abweichung';
+  document.getElementById('farben-hinweis').textContent = modus === 'max'
+    ? 'Jede Reihe bekommt die Farbe ihres Tageshöchstwerts, in Schritten von 2,5 °C.'
+    : 'Jede Reihe bekommt die Farbe ihrer Abweichung vom Monatsmittel, in Schritten von 0,5 °C.';
+  const liste = document.getElementById('farben-liste');
+  liste.innerHTML = '';
+  for (const e of bereiche(modus)) {
+    const punkt = document.createElement('li');
+    const farbe = document.createElement('span');
+    farbe.className = 'farben-feld';
+    farbe.style.background = e.farbe;
+    const nummer = document.createElement('span');
+    nummer.className = 'farben-nummer';
+    nummer.textContent = `Farbe ${e.nummer}`;
+    const text = document.createElement('span');
+    text.className = 'farben-bereich';
+    text.textContent = bereichText(e);
+    punkt.append(farbe, nummer, text);
+    liste.append(punkt);
+  }
+}
+
+// ---------- Reiter ----------
+const reiter = {
+  stricktisch: {knopf: document.getElementById('tab-stricktisch'), ansicht: document.getElementById('ansicht-stricktisch')},
+  farben: {knopf: document.getElementById('tab-farben'), ansicht: document.getElementById('ansicht-farben')}
+};
+function zeigeReiter(name) {
+  for (const [schluessel, teil] of Object.entries(reiter)) {
+    const aktiv = schluessel === name;
+    teil.knopf.classList.toggle('aktiv', aktiv);
+    teil.knopf.setAttribute('aria-selected', String(aktiv));
+    teil.ansicht.hidden = !aktiv;
+  }
+  if (name === 'farben') zeigeFarben();
+  window.scrollTo(0, 0);
+}
+reiter.stricktisch.knopf.addEventListener('click', () => zeigeReiter('stricktisch'));
+reiter.farben.knopf.addEventListener('click', () => zeigeReiter('farben'));
+
+// ---------- Bedienung ----------
+const auswahl = document.getElementById('jahr');
+for (let j = heute.getFullYear(); j >= 2023; j--) auswahl.add(new Option(j, j));
+
+const auswahlModus = document.getElementById('modus');
+auswahlModus.addEventListener('change', () => {
+  modus = auswahlModus.value;
+  zeigeKarte();
+  if (!reiter.farben.ansicht.hidden) zeigeFarben();
+});
+
+// Eine Reihe weiter
+document.getElementById('karte-haken').addEventListener('click', () => {
+  const naechster = tagNach(start);
+  start = naechster ? naechster.datum : null;  // nach der letzten Reihe ins Endbild
+  zeigeKarte();
+});
+
+// Starttag frei wählen
+const feldAb = document.getElementById('ab-datum');
+feldAb.addEventListener('change', () => {
+  const gewaehlt = feldAb.value;
+  if (!gewaehlt) return;
+  const treffer = tagBei(gewaehlt);
+  start = treffer ? treffer.datum : (zustand.tage[zustand.tage.length - 1]?.datum ?? null);
+  zeigeKarte();
+});
+
+document.getElementById('ab-heute').addEventListener('click', () => {
+  if (!zustand.tage.length) return;
+  const treffer = tagBei(heuteIso);
+  start = treffer ? treffer.datum : zustand.tage[zustand.tage.length - 1].datum;
+  zeigeKarte();
+});
+
+// Beim Öffnen: im laufenden Jahr der heutige Tag, in früheren Jahren der 1. Januar
+const startBeimOeffnen = (jahr, tage) => {
+  if (!tage.length) return null;
+  if (Number(jahr) !== heute.getFullYear()) return tage[0].datum;
+  const treffer = tage.find(t => t.datum >= heuteIso);
+  return treffer ? treffer.datum : tage[tage.length - 1].datum;
+};
+
+async function zeigen() {
+  const jahr = auswahl.value;
+  const hinweis = document.getElementById('hinweis');
+  hinweis.textContent = 'Daten werden geladen …';
+  const {tage, fehler} = await ladeJahr(jahr);
+  if (auswahl.value !== jahr) return; // inzwischen anderes Jahr gewählt
+  zustand = {jahr, tage};
+  start = startBeimOeffnen(jahr, tage);
+  hinweis.textContent = fehler ? 'Keine Daten verfügbar' : '';
+  hinweis.title = fehler ? fehler.message : '';
+  zeigeKarte();
+}
+auswahl.addEventListener('change', zeigen);
+zeigen();
+</script>
+</body>
+</html>
